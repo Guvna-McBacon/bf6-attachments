@@ -1,0 +1,75 @@
+name: Update and publish site
+
+on:
+  schedule:
+    - cron: '17 9 * * *'   # every day at 09:17 UTC
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      accept_big_change:
+        description: Accept a large change that the safety check refused
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Check for new weapon data
+        id: update
+        continue-on-error: true
+        run: python updater/update.py ${{ inputs.accept_big_change && '--accept-big-change' || '' }}
+
+      # Saves new data. With nothing new it still saves the check date every 25 days,
+      # because GitHub switches off schedules in repositories with no activity for 60 days.
+      - name: Save the data
+        if: steps.update.outcome == 'success'
+        run: |
+          age=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          if git diff --quiet -- site/data/attachments.json && [ "$age" -lt 25 ]; then
+            echo "Nothing to save."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/data
+          git commit -m "Update weapon data"
+          git push
+
+      # After a refused update the site is only republished for changes you pushed,
+      # and it then carries the last good data.
+      - uses: actions/configure-pages@v6
+        if: steps.update.outcome == 'success' || github.event_name == 'push'
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.update.outcome == 'success' || github.event_name == 'push'
+        with:
+          path: site
+      - name: Publish
+        id: deploy
+        if: steps.update.outcome == 'success' || github.event_name == 'push'
+        uses: actions/deploy-pages@v5
+
+      - name: Report a refused update
+        if: steps.update.outcome == 'failure'
+        run: |
+          echo "::error::The new weapon data was refused. The site still shows the last good data. See the 'Check for new weapon data' step."
+          exit 1
